@@ -141,7 +141,7 @@ cargo test --locked
 cargo run --locked -- --demo hw --json
 ```
 
-或 `cargo install --path . --locked` 安装 `ktp` 命令。Lockfile 随源码提供。推送与 `Cargo.toml` 版本对应的 `v*` 标签后，GitHub Actions 会分别构建并测试 Windows x64、Linux x64 和 Linux ARM64 包，再连同源码和 `SHA256SUMS.txt` 创建草稿 Release。
+或 `cargo install --path . --locked` 安装 `ktp` 命令。Lockfile 随源码提供。推送与 `Cargo.toml` 版本对应的 `v*` 标签后，GitHub Actions 会分别构建并测试 Windows x64、Linux x64 和 Linux ARM64 包，再将三个平台的二进制包和 `SHA256SUMS.txt` 上传至草稿 Release。源码使用 GitHub 自动提供的压缩包。
 
 ## 来源和范围
 

@@ -3,6 +3,16 @@ on:
   push:
     tags: ['v*']
 
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to package (e.g. v0.6.0)
+        required: true
+        type: string
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
 permissions:
   contents: read
 
@@ -25,12 +35,13 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
       - name: Check tag and native architecture
         shell: bash
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
-          test "$GITHUB_REF_NAME" = "v$version"
+          test "$RELEASE_TAG" = "v$version"
           test "$(uname -m)" = "${{ matrix.arch }}"
           echo "PACKAGE=ketangpai-cli-$version-${{ matrix.platform }}" >> "$GITHUB_ENV"
       - name: Build and test
@@ -66,6 +77,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
       - uses: actions/download-artifact@v7
         with:
@@ -75,7 +87,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          prefix="ketangpai-cli-${GITHUB_REF_NAME#v}"
+          prefix="ketangpai-cli-${RELEASE_TAG#v}"
           git archive --format=zip --prefix="$prefix/" -o "dist/$prefix-rust-source.zip" HEAD
           (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS.txt)
-          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "$GITHUB_REF_NAME" --generate-notes dist/*
+          gh release create "$RELEASE_TAG" --verify-tag --draft --title "$RELEASE_TAG" --generate-notes dist/*

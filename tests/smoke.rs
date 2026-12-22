@@ -121,7 +121,7 @@ fn mcp_stdio_lists_and_calls_read_only_tools() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 19);
     assert_eq!(
         names,
         std::collections::BTreeSet::from([
@@ -139,6 +139,8 @@ fn mcp_stdio_lists_and_calls_read_only_tools() {
             "find_materials",
             "plan_material_download",
             "download_material",
+            "plan_homework_download",
+            "download_homework",
             "list_chapters",
             "get_chapter_progress",
             "get_progress_overview",
@@ -149,7 +151,10 @@ fn mcp_stdio_lists_and_calls_read_only_tools() {
     assert!(
         tools
             .iter()
-            .filter(|t| !matches!(t["name"].as_str(), Some("login" | "download_material")))
+            .filter(|t| !matches!(
+                t["name"].as_str(),
+                Some("login" | "download_material" | "download_homework")
+            ))
             .all(|t| t["annotations"]["readOnlyHint"] == true)
     );
     send(
@@ -203,6 +208,28 @@ fn mcp_stdio_lists_and_calls_read_only_tools() {
         2,
         "{result}"
     );
+    for (id, name) in [
+        (12, "get_homework_detail"),
+        (13, "plan_homework_download"),
+        (14, "download_homework"),
+    ] {
+        send(
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":{"course":"数字电路","homework":"hw-1"}}}),
+        );
+        let response = receive();
+        let result = &response["result"];
+        assert!(!result.to_string().contains("private"));
+        match name {
+            "get_homework_detail" => assert_eq!(
+                result["structuredContent"]["description"],
+                "画出真值表。\n提交 PDF & 源文件。"
+            ),
+            "plan_homework_download" => {
+                assert_eq!(result["structuredContent"]["items"][0]["status"], "planned")
+            }
+            _ => assert_eq!(result["isError"], true),
+        }
+    }
     send(
         json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"download_material","arguments":{"course":"数字电路","data_id":"mat-1"}}}),
     );
@@ -313,6 +340,64 @@ fn new_cli_features_work_offline_and_never_download_in_demo() {
             .success()
     );
     assert!(!missing.exists());
+}
+
+#[test]
+fn homework_prompts_and_safe_download_plans() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .current_dir(tmp.path())
+            .args(["--demo", "--json"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let json = |args: &[&str]| {
+        let out = run(args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let data: Value = serde_json::from_slice(&out.stdout).unwrap();
+        for secret in ["private", "downloadv5", "answer.pdf"] {
+            assert!(!data.to_string().contains(secret));
+        }
+        data
+    };
+    let full = json(&["hw-ls", "数字", "--full"]);
+    assert_eq!(full["items"][0], json(&["hw-info", "数字", "hw-1"]));
+    assert_eq!(full["items"][1]["description"], "");
+    assert_eq!(
+        full["items"][0]["description"],
+        "画出真值表。\n提交 PDF & 源文件。"
+    );
+    assert!(
+        json(&["hw-ls", "数字"])["items"][0]
+            .get("description")
+            .is_none()
+    );
+    let plan = json(&["hw-download", "数字", "1", "--dry-run"]);
+    assert_eq!(plan["items"][0]["name"], "实验题目.pdf");
+    assert_eq!(plan["items"][0]["status"], "planned");
+    let all = json(&["hw-download", "数字", "--all", "--dry-run"]);
+    assert_eq!(all["items"].as_array().unwrap().len(), 5);
+    assert_eq!(all["items"][1]["status"], "skipped");
+    for args in [
+        &["1"][..],
+        &["--dry-run"],
+        &["--all", "1", "--dry-run"],
+        &["0", "--dry-run"],
+        &["1", "--dry-run", "--max-files", "0"],
+    ] {
+        assert!(
+            !run(&[&["hw-download", "数字"][..], args].concat())
+                .status
+                .success()
+        );
+    }
+    assert!(!tmp.path().join("downloads").exists());
 }
 
 #[test]

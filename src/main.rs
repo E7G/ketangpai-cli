@@ -74,7 +74,27 @@ enum Command {
         days: Option<u16>,
     },
     /// 查看某门课的全部作业。
-    HwLs { course: String },
+    HwLs {
+        course: String,
+        /// 逐份获取题干与附件信息。
+        #[arg(long)]
+        full: bool,
+    },
+    /// 下载指定作业的教师附件；--all 下载整门课的作业附件。
+    HwDownload {
+        course: String,
+        /// 作业 ID 或从 1 开始的序号。
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        homework: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value_t = 20)]
+        max_files: usize,
+        #[arg(long, default_value = "downloads")]
+        dir: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// 按序号或 ID 查询作业详情。
     HwInfo { course: String, homework: String },
     /// 查看课程内测试（不是教务处统一考试）。
@@ -208,7 +228,7 @@ fn dump<T: Serialize>(value: &T) -> Result<()> {
 
 fn issue_list(errors: &[Issue]) {
     if !errors.is_empty() {
-        eprintln!("部分课程未能查询到（{} 项）：", errors.len());
+        eprintln!("部分查询失败（{} 项）：", errors.len());
         for i in errors {
             eprintln!(
                 "  {}（{}）：{}",
@@ -368,9 +388,51 @@ fn row(item: &Item, index: usize, show_course: bool) {
         terminal(&item.id),
         extra
     );
+    if let Some(body) = &item.description {
+        if body.is_empty() {
+            println!("      正文：未提供，请查看标题或附件。");
+        } else {
+            println!("      正文：");
+            for line in body.lines() {
+                println!("        {}", terminal(line));
+            }
+        }
+    }
     for a in &item.attachments {
         println!("      附件：{}", terminal(&a.name));
     }
+}
+
+fn download_report(report: &download::Batch, json: bool) -> Result<u8> {
+    if json {
+        dump(report)?;
+    } else {
+        if report.items.is_empty() {
+            println!("没有匹配的附件。");
+        }
+        for i in &report.items {
+            println!(
+                "  {} · {}{}",
+                i.status,
+                match &i.name {
+                    Some(name) => format!("{} · {}", terminal(&i.material), terminal(name)),
+                    None => terminal(&i.material),
+                },
+                i.reason
+                    .as_deref()
+                    .map(|r| format!(" · {}", terminal(r)))
+                    .unwrap_or_default()
+            );
+        }
+        if report.limited {
+            println!("  达到扫描或下载数量限制；结果可能不完整。");
+        }
+    }
+    Ok(if report.items.iter().any(|i| i.status == "failed") {
+        3
+    } else {
+        0
+    })
 }
 
 fn list(label: &str, data: &Listing<Item>, json: bool, show_course: bool) -> Result<u8> {
@@ -600,11 +662,30 @@ async fn run(cli: Cli) -> Result<u8> {
                 cli.json,
             );
         }
-        Command::HwLs { course } => {
+        Command::HwDownload {
+            course,
+            homework,
+            dir,
+            max_files,
+            dry_run,
+            ..
+        } => {
+            let report = download::homework(
+                &mut api,
+                &scope,
+                &course,
+                homework.as_deref(),
+                &dir,
+                dry_run,
+                max_files,
+            )
+            .await?;
+            return download_report(&report, cli.json);
+        }
+        Command::HwLs { course, full } => {
             return list(
                 "作业",
-                &api.list(&scope, Kind::Homework, Some(&course), None, "0")
-                    .await?,
+                &api.homework_list(&scope, &course, full).await?,
                 cli.json,
                 false,
             );
@@ -894,32 +975,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 },
             )
             .await?;
-            if cli.json {
-                dump(&report)?;
-            } else {
-                if report.items.is_empty() {
-                    println!("没有匹配的附件。");
-                }
-                for i in &report.items {
-                    println!(
-                        "  {} · {}{}",
-                        i.status,
-                        terminal(i.name.as_deref().unwrap_or(&i.material)),
-                        i.reason
-                            .as_deref()
-                            .map(|r| format!(" · {}", terminal(r)))
-                            .unwrap_or_default()
-                    );
-                }
-                if report.limited {
-                    println!("  达到扫描或下载数量限制；结果可能不完整。");
-                }
-            }
-            return Ok(if report.items.iter().any(|i| i.status == "failed") {
-                3
-            } else {
-                0
-            });
+            return download_report(&report, cli.json);
         }
         Command::Mcp | Command::Login { .. } | Command::Status { .. } => {
             unreachable!()

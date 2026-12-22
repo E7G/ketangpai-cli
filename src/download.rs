@@ -244,14 +244,161 @@ fn matches_keyword(row: &Value, keyword: &str) -> bool {
         })
 }
 
+struct Downloads<'a> {
+    batch: Batch,
+    remaining: usize,
+    output: &'a Path,
+    dry_run: bool,
+    http: Option<reqwest::Client>,
+}
+
+fn denied(data: &Value) -> bool {
+    data.get("candownload")
+        .is_some_and(|v| v != true && integer(v) != Some(1))
+}
+
+impl<'a> Downloads<'a> {
+    fn new(api: &Service, output: &'a Path, dry_run: bool, max_files: usize) -> Result<Self> {
+        if !(1..=100).contains(&max_files) {
+            return Err(err("单批下载数量必须在 1–100 之间。"));
+        }
+        if matches!(api.0, Client::Demo) && !dry_run {
+            return Err(err("离线演示只支持 --dry-run，不会创建文件。"));
+        }
+        Ok(Self {
+            batch: Batch {
+                items: vec![],
+                limited: false,
+            },
+            remaining: max_files,
+            output,
+            dry_run,
+            http: None,
+        })
+    }
+
+    async fn append(&mut self, label: &str, data: &Value) -> Result<()> {
+        let batch = &mut self.batch;
+        if denied(data) {
+            batch.items.push(result(
+                label,
+                None,
+                "skipped",
+                None,
+                Some("课堂派不允许下载。"),
+            ));
+            return Ok(());
+        }
+        let Some(attachments) = data["attachment"].as_array().filter(|a| !a.is_empty()) else {
+            batch
+                .items
+                .push(result(label, None, "skipped", None, Some("没有附件。")));
+            return Ok(());
+        };
+        for f in attachments {
+            if self.remaining == 0 {
+                batch.limited = true;
+                return Ok(());
+            }
+            let name = filename(&text(&f["name"]).unwrap_or_else(|| "attachment.bin".into()));
+            if denied(f) {
+                batch.items.push(result(
+                    label,
+                    Some(name),
+                    "skipped",
+                    None,
+                    Some("课堂派不允许下载。"),
+                ));
+                continue;
+            }
+            let Some(url) = f["url"].as_str().and_then(attachment_url) else {
+                batch.items.push(result(
+                    label,
+                    Some(name),
+                    "skipped",
+                    None,
+                    Some("没有受支持的 HTTPS 下载链接。"),
+                ));
+                continue;
+            };
+            self.remaining -= 1;
+            if self.dry_run {
+                batch
+                    .items
+                    .push(result(label, Some(name), "planned", None, None));
+                continue;
+            }
+            std::fs::create_dir_all(self.output).map_err(|_| err("无法创建下载目录。"))?;
+            if self.http.is_none() {
+                self.http = Some(create_http()?);
+            }
+            match transfer(self.http.as_ref().unwrap(), url, self.output, &name).await {
+                Ok(true) => batch.items.push(result(
+                    label,
+                    Some(name.clone()),
+                    "saved",
+                    Some(self.output.join(name)),
+                    None,
+                )),
+                Ok(false) => batch.items.push(result(
+                    label,
+                    Some(name),
+                    "skipped",
+                    None,
+                    Some("同名文件已存在，未覆盖。"),
+                )),
+                Err(e) => batch.items.push(result(
+                    label,
+                    Some(name),
+                    "failed",
+                    None,
+                    Some(&e.to_string()),
+                )),
+            }
+        }
+        Ok(())
+    }
+}
+
+pub async fn homework(
+    api: &mut Service,
+    scope: &Scope,
+    course: &str,
+    selector: Option<&str>,
+    output: &Path,
+    dry_run: bool,
+    max_files: usize,
+) -> Result<Batch> {
+    let mut files = Downloads::new(api, output, dry_run, max_files)?;
+    let listing = api.homework_list(scope, course, false).await?;
+    let entries = match selector {
+        Some(s) => std::slice::from_ref(crate::service::select_homework(&listing.items, s)?),
+        None => listing.items.as_slice(),
+    };
+    for entry in entries {
+        if files.remaining == 0 {
+            files.batch.limited = true;
+            break;
+        }
+        // Homework has no material-level opt-in. Only the teacher's attachment
+        // list from the student detail endpoint is eligible (never answers).
+        match api.homework_data(entry).await {
+            Ok(data) => files.append(&entry.title, &data).await?,
+            Err(e) if e.is_auth() => return Err(e),
+            Err(e) => files.batch.items.push(result(
+                &entry.title,
+                None,
+                "failed",
+                None,
+                Some(&e.to_string()),
+            )),
+        }
+    }
+    Ok(files.batch)
+}
+
 pub async fn batch(api: &mut Service, scope: &Scope, options: Options<'_>) -> Result<Batch> {
-    if !(1..=100).contains(&options.max_files) {
-        return Err(err("单批下载数量必须在 1–100 之间。"));
-    }
-    let is_demo = matches!(api.0, Client::Demo);
-    if is_demo && !options.dry_run {
-        return Err(err("离线演示只支持 download --dry-run，不会创建文件。"));
-    }
+    let mut files = Downloads::new(api, options.output, options.dry_run, options.max_files)?;
     let course_list = api.courses(scope).await?;
     let course = choose(&course_list.items, options.course)?;
     let (rows, limited) = crate::student::walk(
@@ -262,14 +409,9 @@ pub async fn batch(api: &mut Service, scope: &Scope, options: Options<'_>) -> Re
         options.depth,
     )
     .await?;
-    let mut batch = Batch {
-        items: vec![],
-        limited,
-    };
+    files.batch.limited = limited;
     let mut ids = std::collections::HashSet::new();
     let keyword = options.keyword.map(str::to_lowercase);
-    let mut counted = 0;
-    let mut http = None;
     for item in rows {
         let row = item.row;
         let item_id = id(&row, &["id"])?;
@@ -281,7 +423,7 @@ pub async fn batch(api: &mut Service, scope: &Scope, options: Options<'_>) -> Re
         }
         let label = first(&row, &["title", "name"]).unwrap_or_else(|| item_id.clone());
         if integer(&row["contenttype"]) == Some(8) || integer(&row["candownload"]) == Some(0) {
-            batch.items.push(result(
+            files.batch.items.push(result(
                 &label,
                 None,
                 "skipped",
@@ -290,8 +432,8 @@ pub async fn batch(api: &mut Service, scope: &Scope, options: Options<'_>) -> Re
             ));
             continue;
         }
-        if counted == options.max_files {
-            batch.limited = true;
+        if files.remaining == 0 {
+            files.batch.limited = true;
             break;
         }
         let data = match api
@@ -305,14 +447,15 @@ pub async fn batch(api: &mut Service, scope: &Scope, options: Options<'_>) -> Re
             Ok(value) => value,
             Err(e) if e.is_auth() => return Err(e),
             Err(e) => {
-                batch
+                files
+                    .batch
                     .items
                     .push(result(&label, None, "failed", None, Some(&e.to_string())));
                 continue;
             }
         };
         if integer(&data["candownload"]) != Some(1) {
-            batch.items.push(result(
+            files.batch.items.push(result(
                 &label,
                 None,
                 "skipped",
@@ -321,70 +464,43 @@ pub async fn batch(api: &mut Service, scope: &Scope, options: Options<'_>) -> Re
             ));
             continue;
         }
-        let Some(attachments) = data["attachment"].as_array().filter(|a| !a.is_empty()) else {
-            batch
-                .items
-                .push(result(&label, None, "skipped", None, Some("没有附件。")));
-            continue;
-        };
-        for f in attachments {
-            if counted >= options.max_files {
-                batch.limited = true;
-                return Ok(batch);
-            }
-            let name = filename(&text(&f["name"]).unwrap_or_else(|| "attachment.bin".into()));
-            let Some(url) = f["url"].as_str().and_then(attachment_url) else {
-                batch.items.push(result(
-                    &label,
-                    Some(name),
-                    "skipped",
-                    None,
-                    Some("没有受支持的 HTTPS 下载链接。"),
-                ));
-                continue;
-            };
-            counted += 1;
-            if options.dry_run {
-                batch
-                    .items
-                    .push(result(&label, Some(name), "planned", None, None));
-                continue;
-            }
-            std::fs::create_dir_all(options.output).map_err(|_| err("无法创建下载目录。"))?;
-            if http.is_none() {
-                http = Some(create_http()?);
-            }
-            match transfer(http.as_ref().unwrap(), url, options.output, &name).await {
-                Ok(true) => batch.items.push(result(
-                    &label,
-                    Some(name.clone()),
-                    "saved",
-                    Some(options.output.join(name)),
-                    None,
-                )),
-                Ok(false) => batch.items.push(result(
-                    &label,
-                    Some(name),
-                    "skipped",
-                    None,
-                    Some("同名文件已存在，未覆盖。"),
-                )),
-                Err(e) => batch.items.push(result(
-                    &label,
-                    Some(name),
-                    "failed",
-                    None,
-                    Some(&e.to_string()),
-                )),
-            }
-        }
+        files.append(&label, &data).await?;
     }
-    Ok(batch)
+    Ok(files.batch)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn respects_download_flags_host_and_attempt_limit() {
+        let mut sink = Downloads::new(&Service(Client::Demo), Path::new("."), true, 1).unwrap();
+        let file = json!({"name":"../task.doc","url":"https://downloadv5.ketangpai.com/a"});
+        sink.append("hw", &json!({"candownload":0,"attachment":[file]}))
+            .await
+            .unwrap();
+        sink.append(
+            "hw",
+            &json!({"attachment":[
+                {"url":"https://downloadv5.ketangpai.com/a","candownload":false},
+                {"url":"https://example.org/file"},
+                file, file
+            ]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sink.batch
+                .items
+                .iter()
+                .map(|i| i.status)
+                .collect::<Vec<_>>(),
+            ["skipped", "skipped", "skipped", "planned"]
+        );
+        assert_eq!(sink.batch.items[3].name.as_deref(), Some("task.doc"));
+        assert!(sink.batch.limited);
+    }
 
     #[tokio::test]
     async fn streams_complete_response_and_does_not_overwrite() {

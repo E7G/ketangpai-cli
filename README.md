@@ -13,7 +13,17 @@
 .\ktp.exe --help
 ```
 
-### 账号密码登录（与学习通版相同的配置方式）
+## Linux 快速开始
+
+在 [Releases](https://github.com/E7G/ketangpai-cli/releases) 选择 `linux-x64`（`uname -m` 为 `x86_64`）或 `linux-arm64`（`aarch64`）。发布包在 Ubuntu 24.04 上原生构建和测试，使用 glibc 和系统 OpenSSL 3。
+
+```bash
+tar -xzf ketangpai-cli-0.6.0-linux-x64.tar.gz  # ARM64 请替换文件名
+./ktp --demo hw-info 数字电路 1
+./ktp login
+```
+
+## 账号密码登录（与学习通版相同的配置方式）
 
 不配置任何文件也可以：执行 `login`，按提示输入本人的手机号（或邮箱）和密码。输入在终端中不可见。
 
@@ -56,7 +66,11 @@
 | `ktp courses --all` | 列出全部可选学期中的课程 |
 | `ktp hw --days 7` | 看未来七天、已逾期、无截止和状态未知的作业；已提交/批改的不计入待办 |
 | `ktp hw-ls 数字电路` | 查看该课作业及提交状态，支持课程 ID 或唯一关键词 |
-| `ktp hw-info 数字电路 1` | 按作业 ID 或从 1 开始的列表序号查看详情 |
+| `ktp hw-info 数字电路 1` | 按作业 ID 或从 1 开始的列表序号查看题干正文和附件名 |
+| `ktp hw-ls 数字电路 --full --json` | 按列表顺序逐份读取题干和附件信息；不加 `--full` 仅查列表 |
+| `ktp hw-download 数字电路 1 --dry-run` | 预览单份作业的教师附件，支持 ID 或序号 |
+| `ktp hw-download 数字电路 1 --dir reports` | 下载该作业的附件 |
+| `ktp hw-download 数字电路 --all --dir reports` | 批量下载该课程的作业附件 |
 | `ktp notice --course 数字电路 --keyword 复习` | 搜课程公告标题，不读取通知中心私信 |
 | `ktp notifications --unread --full` | 读取课堂派「通知中心」；按标题、正文或课程名筛选，不标记已读 |
 | `ktp exam --course 数据结构` | 查看课程内测验，不是教务处统一考试 |
@@ -80,6 +94,12 @@
 
 - `progress` 汇总课堂派网页返回的互动课件、资料、作业和课程测验状态，不把该汇总等同于学校的成绩或官方必修任务点统计。没有章节的课程会尝试从普通活动标签汇总。可指定 `--directory ID`、`--depth 0–8` 与 `--todo`；全课程模式可用 `--max-courses` 控制范围。
 - `download` 默认扫描两层子目录、最多尝试 20 个附件；可用 `--depth 0–8`、`--max-files 1–100` 或 `--material ID` 控制范围。单个附件上限 256 MiB。外链、未授权或不支持的下载地址会跳过，失败条目单列。`--demo download` 仅允许 `--dry-run`，不会写文件。
+
+### 作业正文与附件
+
+- `hw-info`、`hw-ls --full` 和 MCP `get_homework_detail` 的 `description` 为纯文本，保留段落和换行，不返回原始 HTML。空字符串表示没有独立正文，要求可能在标题、图片或附件里。不会提取附件内的文字。批量查询中详情失败的条目保留列表信息，不带 `description`，同时列入 `errors`。
+- `hw-download` 必须指定一份作业或显式传 `--all`。只处理作业详情里的教师附件，不下载答案或学生提交。可先加 `--dry-run` 预览。默认下载目录为 `downloads`，同名文件跳过、不覆盖。每批默认最多尝试 20 个附件，可用 `--max-files 1–100` 修改，单个附件上限 256 MiB。显式禁止下载、无附件或不支持的链接会列为 `skipped`，下载失败返回退出码 3。
+- 下载报告沿用资料下载的 JSON 格式：`material` 为作业标题，`name` 为文件名，不输出签名链接。`limited: true` 时可提高上限或按作业分批下载。
 
 ### 终端巡检
 
@@ -107,13 +127,13 @@
 | 登录及课程 | `login`、`get_profile`、`list_semesters`、`list_courses` |
 | 作业、测验及进度 | `list_homework`、`get_homework_detail`、`get_homework_deadlines`、`list_exams`（课程测验）、`list_chapters`、`get_chapter_progress`、`get_progress_overview` |
 | 通知 | `list_notifications`（通知中心）、`list_notices`（课程公告） |
-| 资料与文件 | `list_materials`、`find_materials`、`plan_material_download`、`download_material` |
+| 资料与文件 | `list_materials`、`find_materials`、`plan_material_download`、`download_material`、`plan_homework_download`、`download_homework` |
 
-`download_material` 默认不写文件，只有本机操作者预设了**已存在的** `KETANGPAI_MCP_OUTPUT_DIR` 才允许保存。工具调用者不能传任意目录，已有文件不会被覆盖。
+`plan_homework_download` 和 `download_homework` 与 `get_homework_detail` 一样传 `course` 和 `homework`（可加 `semester` 与 `term`），每次处理一份作业。`download_homework` 和 `download_material` 默认不写文件，只有本机操作者预设了**已存在的** `KETANGPAI_MCP_OUTPUT_DIR` 才允许保存。工具调用者不能传任意目录，已有文件不会被覆盖。
 
 ## 从源码构建
 
-本次构建使用 Rust 1.98.0。Windows 使用 MSVC 与 Windows SDK；Linux 使用系统 OpenSSL（如 Debian/Ubuntu 的 `libssl-dev` 和 `pkg-config`）。不需要 Python 或 Node。
+使用最新稳定版 Rust。Windows 使用 MSVC 与 Windows SDK；Linux 使用系统 OpenSSL（如 Debian/Ubuntu 的 `libssl-dev` 和 `pkg-config`）。不需要 Python 或 Node。
 
 ```text
 cargo build --release --locked
@@ -121,7 +141,7 @@ cargo test --locked
 cargo run --locked -- --demo hw --json
 ```
 
-或 `cargo install --path . --locked` 安装 `ktp` 命令。Lockfile 随源码提供。
+或 `cargo install --path . --locked` 安装 `ktp` 命令。Lockfile 随源码提供。推送与 `Cargo.toml` 版本对应的 `v*` 标签后，GitHub Actions 会分别构建并测试 Windows x64、Linux x64 和 Linux ARM64 包，再连同源码和 `SHA256SUMS.txt` 创建草稿 Release。
 
 ## 来源和范围
 

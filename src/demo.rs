@@ -35,8 +35,13 @@ pub fn answer(endpoint: Endpoint, payload: &Value) -> Value {
             }
             _ => json!([]),
         },
-        Endpoint::Homework => json!({"title":"组合逻辑练习", "endtime":hours(15), "fullscore":100,
-                                    "attachment":[{"name":"实验题目.pdf", "size":"96 KB"}]}),
+        Endpoint::Homework => match payload["homeworkid"].as_str() {
+            Some("hw-1") => json!({"title":"组合逻辑练习", "endtime":hours(15), "fullscore":100,
+                "description":"<p>画出<strong>真值表</strong>。</p><p>提交 PDF &amp; 源文件。</p>",
+                "answer":"private-answer", "answer_attachment":[{"name":"answer.pdf"}],
+                "attachment":[{"name":"实验题目.pdf", "size":"96 KB","url":"https://downloadv5.ketangpai.com/example?sign=private"}]}),
+            _ => json!({"description":"","attachment":[]}),
+        },
         Endpoint::CourseContent => {
             let ty = &payload["contenttype"];
             let mut pages = 1;

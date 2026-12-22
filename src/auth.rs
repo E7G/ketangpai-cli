@@ -136,10 +136,9 @@ pub fn resolve(explicit: CredentialsInput) -> Result<Option<Credentials>> {
     if let Some(path) = env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("config.json")))
+        && path.is_file()
     {
-        if path.is_file() {
-            return read_config(&path, true);
-        }
+        return read_config(&path, true);
     }
     read_config(Path::new("config.json"), false)
 }

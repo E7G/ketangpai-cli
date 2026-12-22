@@ -122,6 +122,9 @@ pub struct Item {
     pub question_count: Option<i64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    /// None for list rows; an empty string means the teacher supplied no text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -234,6 +237,46 @@ fn link(path: &str, params: &[(&str, &str)]) -> String {
         .extend_pairs(params)
         .finish();
     format!("{WEB}/#/{path}?{query}")
+}
+
+// Extract only the prompt. Never serialize the raw response (answers, signed URLs).
+fn homework_text(input: &str) -> String {
+    use ego_tree::iter::Edge;
+    use scraper::{Html, Node};
+    let doc = Html::parse_fragment(input);
+    let mut out = String::new();
+    let mut hidden = 0;
+    for edge in doc.tree.root().traverse() {
+        let (node, open) = match edge {
+            Edge::Open(n) => (n, true),
+            Edge::Close(n) => (n, false),
+        };
+        match node.value() {
+            Node::Text(t) if open && hidden == 0 => out.push_str(t),
+            Node::Element(el) => match el.name() {
+                "script" | "style" | "template" | "noscript" => {
+                    hidden += if open { 1 } else { -1 };
+                }
+                _ if hidden != 0 => (),
+                "p" | "br" | "div" | "li" | "tr" | "pre" | "blockquote" | "h1" | "h2" | "h3"
+                | "h4" | "h5" | "h6" => out.push('\n'),
+                "td" | "th" if !open => out.push('\t'),
+                "img" if open => out.push_str(
+                    el.attr("alt")
+                        .filter(|a| !a.is_empty())
+                        .unwrap_or("【图片见网页】"),
+                ),
+                _ => (),
+            },
+            _ => (),
+        }
+    }
+    out.replace('\u{a0}', " ")
+        .lines()
+        .map(str::trim_end)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn attachments(v: &Value) -> Vec<Attachment> {
@@ -547,19 +590,38 @@ impl Service {
         let out = self
             .list(scope, Kind::Homework, Some(course), None, "0")
             .await?;
-        let mut entry = out
-            .items
-            .iter()
-            .find(|x| x.id == homework)
-            .or_else(|| {
-                homework
-                    .parse::<usize>()
-                    .ok()?
-                    .checked_sub(1)
-                    .and_then(|i| out.items.get(i))
-            })
-            .cloned()
-            .ok_or_else(|| err("找不到作业，请先运行 ktp hw-ls，再使用作业 ID 或序号。"))?;
+        let mut entry = select_homework(&out.items, homework)?.clone();
+        self.fill_homework(&mut entry).await?;
+        Ok(entry)
+    }
+
+    pub async fn homework_list(
+        &mut self,
+        scope: &Scope,
+        course: &str,
+        full: bool,
+    ) -> Result<Listing<Item>> {
+        let mut listing = self
+            .list(scope, Kind::Homework, Some(course), None, "0")
+            .await?;
+        if full {
+            for entry in &mut listing.items {
+                if let Err(e) = self.fill_homework(entry).await {
+                    if e.is_auth() {
+                        return Err(e);
+                    }
+                    listing.errors.push(Issue {
+                        course_id: entry.course_id.clone(),
+                        course_title: entry.course_title.clone(),
+                        error: format!("作业「{}」：{e}", entry.title),
+                    });
+                }
+            }
+        }
+        Ok(listing)
+    }
+
+    pub(crate) async fn homework_data(&mut self, entry: &Item) -> Result<Value> {
         let data = self
             .0
             .query(Endpoint::Homework, json!({"homeworkid":entry.id}))
@@ -567,6 +629,16 @@ impl Service {
         if !data.is_object() {
             return Err(err("作业详情响应格式不符。"));
         }
+        Ok(data)
+    }
+
+    async fn fill_homework(&mut self, entry: &mut Item) -> Result<()> {
+        let data = self.homework_data(entry).await?;
+        entry.description = Some(
+            first(&data, &["description", "content"])
+                .map(|s| homework_text(&s))
+                .unwrap_or_default(),
+        );
         if let Some(t) = first_time(&data, &["releasetime", "begintime"]) {
             entry.opens_at = Some(t);
         }
@@ -579,7 +651,7 @@ impl Service {
             .find_map(|k| integer(&data[k]).filter(|n| *n >= 0))
             .or(entry.question_count);
         entry.attachments = attachments(&data);
-        Ok(entry)
+        Ok(())
     }
 
     pub async fn deadlines(
@@ -594,6 +666,17 @@ impl Service {
         let result = self.list(scope, Kind::Homework, course, None, "0").await?;
         Ok(build_board(result, days, Utc::now()))
     }
+}
+
+pub(crate) fn select_homework<'a>(items: &'a [Item], selector: &str) -> Result<&'a Item> {
+    items
+        .iter()
+        .find(|x| x.id == selector)
+        .or_else(|| {
+            let i = selector.parse::<usize>().ok()?.checked_sub(1)?;
+            items.get(i)
+        })
+        .ok_or_else(|| err("找不到作业，请先运行 ktp hw-ls，再使用作业 ID 或序号。"))
 }
 
 pub(crate) fn normalize(raw: &Value, kind: Kind, c: &Course) -> Result<Item> {
@@ -622,6 +705,7 @@ pub(crate) fn normalize(raw: &Value, kind: Kind, c: &Course) -> Result<Item> {
         duration_seconds: None,
         question_count: None,
         attachments: vec![],
+        description: None,
     };
     if is_folder {
         return Ok(i);
@@ -710,6 +794,21 @@ fn build_board(result: Listing<Item>, days: Option<u16>, now: DateTime<Utc>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_prompt_without_markup_or_link_targets() {
+        assert_eq!(
+            homework_text(
+                "<p>A &lt; B &amp; C&nbsp;</p><p>写<strong>报告</strong><br>2. <a href='secret'>参考</a></p><script>ignored()</script><style>body{}</style>"
+            ),
+            "A < B & C\n写报告\n2. 参考"
+        );
+        assert_eq!(homework_text("<p>&nbsp;<br></p>"), "");
+        assert_eq!(
+            homework_text("1 < 3\n<img src='secret'>"),
+            "1 < 3\n【图片见网页】"
+        );
+    }
 
     #[test]
     fn parses_seconds_milliseconds_and_china_local_time() {

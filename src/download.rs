@@ -132,6 +132,50 @@ fn create_http() -> Result<reqwest::Client> {
         .map_err(|_| err("无法初始化资料下载客户端。"))
 }
 
+// Compare the media subtype, not arbitrary substrings: "openxmlformats" is
+// part of the official Office MIME types, not an XML error response.
+fn confirmed_headers(headers: &reqwest::header::HeaderMap) -> bool {
+    use reqwest::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+    // Filenames may contain non-ASCII bytes. Only the disposition token is ASCII.
+    if headers.get(CONTENT_DISPOSITION).is_some_and(|value| {
+        value
+            .as_bytes()
+            .split(|&b| b == b';')
+            .next()
+            .is_some_and(|s| s.trim_ascii().eq_ignore_ascii_case(b"attachment"))
+    }) {
+        return true;
+    }
+    let Some(mime) = headers.get(CONTENT_TYPE).and_then(|s| s.to_str().ok()) else {
+        return false;
+    };
+    let media = mime.split(';').next().unwrap_or_default().trim();
+    let Some((_, subtype)) = media.split_once('/') else {
+        return false;
+    };
+    let subtype = subtype.trim().to_ascii_lowercase();
+    !matches!(subtype.as_str(), "" | "html" | "xml" | "json")
+        && !subtype.ends_with("+xml")
+        && !subtype.ends_with("+json")
+}
+
+fn is_office_package(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| {
+            ["pptx", "docx", "xlsx"]
+                .iter()
+                .any(|s| ext.eq_ignore_ascii_case(s))
+        })
+}
+
+fn office_header(bytes: &[u8]) -> bool {
+    // A normal Office Open XML package is a ZIP. Password-protected Office
+    // documents can instead use a Compound File Binary container.
+    bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+}
+
 async fn transfer(
     http: &reqwest::Client,
     mut u: Url,
@@ -176,33 +220,27 @@ async fn transfer(
     if expected_bytes.is_some_and(|n| n > MAX_BYTES) {
         return Err(err("文件超过 256 MiB，请到网页下载。"));
     }
-    let mime = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|s| s.to_str().ok())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let is_attachment = response
-        .headers()
-        .get(reqwest::header::CONTENT_DISPOSITION)
-        .and_then(|s| s.to_str().ok())
-        .is_some_and(|s| s.to_ascii_lowercase().starts_with("attachment"));
-    if !is_attachment
-        && (mime.is_empty()
-            || mime.contains("html")
-            || mime.contains("json")
-            || mime.contains("xml"))
-    {
+    let office = is_office_package(name);
+    if !confirmed_headers(response.headers()) {
         return Err(err("下载服务未返回可确认的附件，请到网页下载。"));
     }
     let mut temp =
         tempfile::NamedTempFile::new_in(directory).map_err(|_| err("无法创建下载临时文件。"))?;
+    let mut prefix = [0u8; 8];
     let mut bytes = 0u64;
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|_| err("下载中断，未保留临时文件。"))?
     {
+        if office && bytes < 8 {
+            let offset = bytes as usize;
+            let n = chunk.len().min(prefix.len() - offset);
+            prefix[offset..offset + n].copy_from_slice(&chunk[..n]);
+            if offset + n == prefix.len() && !office_header(&prefix) {
+                return Err(err("文件头与 Office 文档格式不符，未保存。"));
+            }
+        }
         bytes += chunk.len() as u64;
         if bytes > MAX_BYTES {
             return Err(err("文件超过 256 MiB，请到网页下载。"));
@@ -210,7 +248,8 @@ async fn transfer(
         temp.write_all(&chunk)
             .map_err(|_| err("无法写入本地文件。"))?;
     }
-    if bytes == 0 || expected_bytes.is_some_and(|n| n != bytes) {
+    // Even the fixed part of a ZIP local file header requires 30 bytes.
+    if bytes == 0 || (office && bytes < 30) || expected_bytes.is_some_and(|n| n != bytes) {
         return Err(err("下载回包为空或不完整。"));
     }
     match temp.persist_noclobber(&dest) {
@@ -502,8 +541,71 @@ mod tests {
         assert!(sink.batch.limited);
     }
 
+    #[test]
+    fn office_mime_is_not_an_xml_error() {
+        use reqwest::header::{CONTENT_DISPOSITION, CONTENT_TYPE, HeaderMap, HeaderValue};
+        let mut h = HeaderMap::new();
+        assert!(!confirmed_headers(&h));
+        for mime in [
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/octet-stream; name=report.xml",
+        ] {
+            h.insert(CONTENT_TYPE, HeaderValue::from_static(mime));
+            assert!(confirmed_headers(&h), "{mime}");
+        }
+        for mime in [
+            "text/HTML; charset=utf-8",
+            "application/xhtml+xml",
+            "text/xml",
+            "application/xml",
+            "application/problem+json",
+            "application/json",
+            "invalid",
+        ] {
+            h.insert(CONTENT_TYPE, HeaderValue::from_static(mime));
+            assert!(!confirmed_headers(&h), "{mime}");
+        }
+        h.clear();
+        h.insert(
+            CONTENT_DISPOSITION,
+            HeaderValue::from_bytes("Attachment; filename=\"课件.pptx\"".as_bytes()).unwrap(),
+        );
+        assert!(confirmed_headers(&h));
+    }
+
     #[tokio::test]
-    async fn streams_complete_response_and_does_not_overwrite() {
+    async fn accepts_office_download_but_not_a_disguised_error_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut package = b"PK\x03\x04".to_vec();
+        package.resize(64, 0);
+        let mime = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+        assert!(
+            fetch_fixture(dir.path(), "lesson.PPTX", mime, &package)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("lesson.PPTX")).unwrap(),
+            package
+        );
+        for fake in [
+            b"<html>sign in to download this file</html>".as_slice(),
+            b"PK\x03\x04",
+        ] {
+            assert!(
+                fetch_fixture(dir.path(), "error.pptx", mime, fake)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    async fn fetch_fixture(directory: &Path, name: &str, mime: &str, body: &[u8]) -> Result<bool> {
+        let mut reply=format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).into_bytes();
+        reply.extend_from_slice(body);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let serving = std::thread::spawn(move || {
@@ -516,28 +618,40 @@ mod tests {
                     break;
                 }
             }
-            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 7\r\nConnection: close\r\n\r\nfixture").unwrap();
+            stream.write_all(&reply).unwrap();
         });
-        let dir = tempfile::tempdir().unwrap();
         let http = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
         let u = Url::parse(&format!("http://{address}/sample")).unwrap();
-        // Production passes only URLs that have already cleared attachment_url.
+        let res = transfer(&http, u, directory, name).await;
+        serving.join().unwrap();
+        res
+    }
+    #[tokio::test]
+    async fn streams_complete_response_and_does_not_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
         assert!(
-            transfer(&http, u.clone(), dir.path(), "test.pdf")
-                .await
-                .unwrap()
+            fetch_fixture(
+                dir.path(),
+                "test.pdf",
+                "application/octet-stream",
+                b"fixture"
+            )
+            .await
+            .unwrap()
         );
+        let http = create_http().unwrap();
+        let u = Url::parse("https://downloadv5.ketangpai.com/test").unwrap();
         assert!(!transfer(&http, u, dir.path(), "test.pdf").await.unwrap());
         assert_eq!(
             std::fs::read(dir.path().join("test.pdf")).unwrap(),
             b"fixture"
         );
-        serving.join().unwrap();
     }
+
     #[test]
     fn rejects_non_platform_hosts_and_userinfo() {
         assert!(attachment_url("https://downloadv5.ketangpai.com/path").is_some());

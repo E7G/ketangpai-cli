@@ -18,7 +18,7 @@
 在 [Releases](https://github.com/E7G/ketangpai-cli/releases) 选择 `linux-x64`（`uname -m` 为 `x86_64`）或 `linux-arm64`（`aarch64`）。发布包在 Ubuntu 24.04 上原生构建和测试，使用 glibc 和系统 OpenSSL 3。
 
 ```bash
-tar -xzf ketangpai-cli-0.6.0-linux-x64.tar.gz  # ARM64 请替换文件名
+tar -xzf ketangpai-cli-0.6.1-linux-x64.tar.gz  # ARM64 请替换文件名
 ./ktp --demo hw-info 数字电路 1
 ./ktp login
 ```
@@ -93,7 +93,7 @@ tar -xzf ketangpai-cli-0.6.0-linux-x64.tar.gz  # ARM64 请替换文件名
 ### 章节与资料
 
 - `progress` 汇总课堂派网页返回的互动课件、资料、作业和课程测验状态，不把该汇总等同于学校的成绩或官方必修任务点统计。没有章节的课程会尝试从普通活动标签汇总。可指定 `--directory ID`、`--depth 0–8` 与 `--todo`；全课程模式可用 `--max-courses` 控制范围。
-- `download` 默认扫描两层子目录、最多尝试 20 个附件；可用 `--depth 0–8`、`--max-files 1–100` 或 `--material ID` 控制范围。单个附件上限 256 MiB。外链、未授权或不支持的下载地址会跳过，失败条目单列。`--demo download` 仅允许 `--dry-run`，不会写文件。
+- `download` 默认从根目录（`--directory 0`）扫描两层子目录、最多尝试 20 个附件；可用 `--depth 0–8`、`--max-files 1–100` 或 `--material ID` 控制范围。单个附件上限 256 MiB。外链、未授权或不支持的下载地址会跳过，失败条目单列。`--demo download` 仅允许 `--dry-run`，不会写文件。
 
 ### 作业正文与附件
 

@@ -294,7 +294,12 @@ fn attachments(v: &Value) -> Vec<Attachment> {
 }
 
 pub(crate) fn folder(raw: &Value) -> bool {
-    integer(&raw["item_type"]) == Some(2)
+    // Course material folders can also be returned as type 3 with content type 0.
+    match integer(&raw["item_type"]) {
+        Some(2) => true,
+        Some(3) => integer(&raw["contenttype"]) == Some(0),
+        _ => false,
+    }
 }
 
 fn homework_status(code: Option<i64>) -> &'static str {
@@ -794,6 +799,16 @@ fn build_board(result: Listing<Item>, days: Option<u16>, now: DateTime<Utc>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_both_material_directory_formats() {
+        assert!(folder(&json!({"item_type":"2"})));
+        assert!(folder(&json!({"item_type":3,"contenttype":"0"})));
+        assert!(folder(&json!({"item_type":"3","contenttype":0})));
+        assert!(!folder(&json!({"item_type":3,"contenttype":2})));
+        assert!(!folder(&json!({"item_type":3})));
+        assert!(!folder(&json!({"item_type":1,"contenttype":0})));
+    }
 
     #[test]
     fn reads_prompt_without_markup_or_link_targets() {

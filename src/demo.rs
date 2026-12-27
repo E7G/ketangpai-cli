@@ -71,6 +71,9 @@ pub fn answer(endpoint: Endpoint, payload: &Value) -> Value {
                 json!([{"id":"notice-1", "title":"期中复习安排", "releasetime":hours(-2)}])
             } else if course == "demo-digital" && (ty == 0 || ty == &json!(["2", "8"])) {
                 match dir {
+                    "0" if ty != 0 => {
+                        json!([{"id":"dir-1","name":"第一章：逻辑基础","item_type":"3","contenttype":"0"}])
+                    }
                     "0" => json!([{"id":"dir-1", "name":"第一章：逻辑基础", "item_type":"2"}]),
                     "dir-1" => {
                         json!([{"id":"mat-1", "title":"实验资料", "contenttype":"2", "state":0,"candownload":1,
